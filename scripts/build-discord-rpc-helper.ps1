@@ -29,7 +29,7 @@ function Find-RequiredTool {
 # compatibility fallbacks for the workstation on which this mod was developed;
 # they are no longer requirements for another contributor or GitHub Actions.
 $javaExecutableSuffix = if ($isWindowsHost) { '.exe' } else { '' }
-$javaHomeCandidates = @($env:JAVA_HOME) | Where-Object { $_ }
+$javaHomeCandidates = @(@($env:JAVA_HOME) | Where-Object { $_ })
 if ($isWindowsHost) {
     # Never pass a Windows drive path to Join-Path under Linux PowerShell.
     # GitHub Actions supplies JAVA_HOME, while this fallback remains useful on
@@ -49,7 +49,7 @@ if ($jarOnPath) { $jarCandidates += $jarOnPath.Source }
 $javac = Find-RequiredTool -DisplayName 'javac' -Candidates $javacCandidates
 $jar = Find-RequiredTool -DisplayName 'jar' -Candidates $jarCandidates
 
-$androidSdkRoots = @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT) | Where-Object { $_ }
+$androidSdkRoots = @(@($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT) | Where-Object { $_ })
 if ($isWindowsHost) {
     # As with Java above, only evaluate the workstation fallback on Windows;
     # Linux runners do not have a C: provider for PowerShell to resolve.
