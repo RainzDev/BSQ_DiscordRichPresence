@@ -314,7 +314,7 @@ MAKE_HOOK_MATCH(MainMenuViewController_DidActivate, &MainMenuViewController::Did
 
     if (firstActivation && !getConfig().HideVisibilityWarnings.GetValue() && getConfig().UseQuestDiscord.GetValue()) {
         const std::string qdStatus = QuestDiscord::GetConnectionStatus();
-        if (qdStatus.find("Discord RPC service was not found. Install Discord and apply the Beat Saber package-visibility patch.")) {
+        if (qdStatus.find("Discord RPC service was not found. Install Discord and apply the Beat Saber package-visibility patch.") != std::string::npos) {
             auto modal = BSML::Lite::CreateModal(self->transform, {100, 40}, []() {});
             // UI creation is optional and can fail under a replaced/custom menu;
             // abort this informational popup without affecting the main menu.
