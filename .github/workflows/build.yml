@@ -28,9 +28,7 @@ jobs:
           submodules: true
           lfs: true
 
-      # The QMOD copies a DEX jar into Beat Saber's ModData directory. Build it
-      # from source on every CI run so an artifact can never silently contain a
-      # stale local helper or omit Quest Discord support entirely.
+      # The native library embeds the freshly compiled Discord bridge.
       - name: Setup Java
         uses: actions/setup-java@v5
         with:
@@ -47,7 +45,7 @@ jobs:
         shell: pwsh
         run: ./scripts/build-discord-rpc-helper.ps1
 
-      - name: Test MBF manifest injector
+      - name: Test presence and MBF manifest injection
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Setup QPM

@@ -5,43 +5,21 @@
 #include "scotland2/shared/modloader.h"
 
 #include <jni.h>
-#include <sys/stat.h>
+#include "discord_dex.hpp"
+#include "presence.hpp"
 #include <unistd.h>
-
-#include <algorithm>
 #include <atomic>
-#include <cerrno>
-#include <charconv>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <ctime>
-#include <fstream>
 #include <exception>
 #include <limits>
 #include <mutex>
 #include <condition_variable>
 #include <optional>
-#include <set>
-#include <sstream>
 #include <string>
 #include <thread>
-#include <vector>
 
 namespace {
     constexpr jlong kApplicationId = 1028340906740420711LL;
     constexpr const char* kRpcVersion = "1";
-    constexpr const char* kHelperSource = "/sdcard/ModData/com.beatgames.beatsaber/Mods/DiscordRichPresence/discord-rpc-helper.jar";
-    // Discord's Quest RPC service currently renders the registered asset key
-    // "quest" as a question-mark placeholder even though that key exists for
-    // this application. The same service already accepts HTTPS cover artwork,
-    // so address the registered asset by its stable Discord CDN URL instead.
-    // This affects only the optional Quest platform badge; Desktop Companion
-    // continues to resolve its own "quest" asset exactly as before.
-    constexpr const char* kQuestBadgeUrl =
-        "https://cdn.discordapp.com/app-assets/1028340906740420711/1502435641714278550.png";
-
     JavaVM* g_vm = nullptr;
     // These references are captured from the Java-created Unity thread. A
     // std::thread attached through JNI normally has no application class loader,
@@ -60,20 +38,6 @@ namespace {
     std::string g_nativeError;
     std::string g_lastLoggedConnectionError;
     std::string g_lastLoggedProtocolError;
-
-    struct PresenceState {
-        std::string phase = "MainMenu";
-        nlohmann::json song = nlohmann::json::object();
-        nlohmann::json stats = nlohmann::json::object();
-        int playerCount = 0;
-        int maxPlayerCount = 0;
-        std::string lobbyCode;
-        std::string partyId;
-        std::time_t songStart = 0;
-        std::time_t songEnd = 0;
-        int songLength = 0;
-        std::time_t pauseStart = 0;
-    };
 
     PresenceState g_state;
     std::mutex g_stateMutex;
@@ -231,69 +195,6 @@ namespace {
         return !CheckAndClearException(env, operation);
     }
 
-    bool CopyHelperToCodeCache(JNIEnv* env, jobject context, std::string& destination) {
-        LocalRef<jclass> contextClass(env, env->GetObjectClass(context));
-        if (!RequireJniValue(env, contextClass.get(), "Context class lookup")) return false;
-        jmethodID getCodeCacheDir = env->GetMethodID(
-            contextClass.get(), "getCodeCacheDir", "()Ljava/io/File;");
-        if (!RequireJniValue(env, getCodeCacheDir, "Context.getCodeCacheDir lookup")) return false;
-
-        LocalRef<jobject> cacheDir(env, env->CallObjectMethod(context, getCodeCacheDir));
-        if (!RequireJniValue(env, cacheDir.get(), "Context.getCodeCacheDir")) return false;
-
-        LocalRef<jclass> fileClass(env, env->FindClass("java/io/File"));
-        if (!RequireJniValue(env, fileClass.get(), "java.io.File lookup")) return false;
-        jmethodID getAbsolutePath = env->GetMethodID(
-            fileClass.get(), "getAbsolutePath", "()Ljava/lang/String;");
-        if (!RequireJniValue(env, getAbsolutePath, "File.getAbsolutePath lookup")) return false;
-
-        LocalRef<jstring> cachePathString(
-            env, static_cast<jstring>(env->CallObjectMethod(cacheDir.get(), getAbsolutePath)));
-        if (!RequireJniValue(env, cachePathString.get(), "File.getAbsolutePath")) return false;
-        std::string cachePath;
-        if (!ReadJString(env, cachePathString.get(), "Read code-cache path", cachePath)) return false;
-        destination = cachePath + "/discord-rpc-helper.jar";
-
-        std::ifstream input(kHelperSource, std::ios::binary);
-        if (!input) {
-            g_nativeError = std::string("Quest Discord helper is missing: ") + kHelperSource;
-            return false;
-        }
-
-        // Existing helper copies are read-only by design. Temporarily restore
-        // owner write access before truncating; ENOENT is expected on first run.
-        if (chmod(destination.c_str(), 0600) != 0 && errno != ENOENT) {
-            g_nativeError = "Could not make the existing Quest Discord helper writable";
-            return false;
-        }
-        std::ofstream output(destination, std::ios::binary | std::ios::trunc);
-        if (!output) {
-            g_nativeError = "Could not create the private Quest Discord helper copy";
-            return false;
-        }
-        if (chmod(destination.c_str(), 0444) != 0) {
-            output.close();
-            std::remove(destination.c_str());
-            g_nativeError = "Could not make the Quest Discord helper read-only";
-            return false;
-        }
-        // Android 14+ requires dynamically loaded code to be read-only before
-        // its contents are written. The already-open descriptor remains writable.
-        output << input.rdbuf();
-        output.flush();
-        if (!output.good()) {
-            output.close();
-            std::remove(destination.c_str());
-            g_nativeError = "Could not finish writing the Quest Discord helper copy";
-            return false;
-        }
-        output.close();
-        return true;
-    }
-
-    // Resolve UnityPlayer through the cached application loader. Unlike
-    // FindClass on a native-attached worker, ClassLoader.loadClass consistently
-    // sees classes packaged with Beat Saber.
     bool CacheActivityContextLocked(JNIEnv* env) {
         if (g_activityContext) return true;
         if (!g_appClassLoader) {
@@ -362,7 +263,12 @@ namespace {
                 return false;
             }
         }
-        return CacheActivityContextLocked(env);
+        if (CacheActivityContextLocked(env)) return true;
+        // Early loader threads may expose only Android's boot class loader.
+        // Let a later Unity-thread initialization capture the app loader.
+        env->DeleteGlobalRef(g_appClassLoader);
+        g_appClassLoader = nullptr;
+        return false;
     }
 
     bool LoadBridgeLocked(JNIEnv* env) {
@@ -384,32 +290,16 @@ namespace {
             classLoaderClass.get(), "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
         if (!RequireJniValue(env, loadClass, "ClassLoader.loadClass lookup")) return false;
 
-        std::string dexPath;
-        if (!CopyHelperToCodeCache(env, g_activityContext, dexPath)) return false;
-
-        LocalRef<jclass> dexLoaderClass(env, env->FindClass("dalvik/system/DexClassLoader"));
-        if (!RequireJniValue(env, dexLoaderClass.get(), "DexClassLoader lookup")) return false;
-        jmethodID dexLoaderCtor = env->GetMethodID(
-            dexLoaderClass.get(),
-            "<init>",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V");
-        if (!RequireJniValue(env, dexLoaderCtor, "DexClassLoader constructor lookup")) return false;
-
-        LocalRef<jstring> dexPathString(env, env->NewStringUTF(dexPath.c_str()));
-        if (!RequireJniValue(env, dexPathString.get(), "Create helper DEX path")) return false;
-        const auto slash = dexPath.find_last_of('/');
-        if (slash == std::string::npos) {
-            g_nativeError = "Quest Discord helper path has no parent directory";
-            return false;
-        }
-        const std::string cachePath = dexPath.substr(0, slash);
-        LocalRef<jstring> cachePathString(env, env->NewStringUTF(cachePath.c_str()));
-        if (!RequireJniValue(env, cachePathString.get(), "Create helper cache path")) return false;
-        LocalRef<jobject> dexLoader(
-            env, env->NewObject(dexLoaderClass.get(), dexLoaderCtor,
-                dexPathString.get(), cachePathString.get(), nullptr, g_appClassLoader));
-        if (!RequireJniValue(env, dexLoader.get(), "DexClassLoader creation")) return false;
-
+        LocalRef<jobject> buffer(env, env->NewDirectByteBuffer(
+            const_cast<unsigned char*>(discordDex), sizeof(discordDex)));
+        if (!RequireJniValue(env, buffer.get(), "Wrap embedded Discord DEX")) return false;
+        LocalRef<jclass> loader(env, env->FindClass("dalvik/system/InMemoryDexClassLoader"));
+        if (!RequireJniValue(env, loader.get(), "InMemoryDexClassLoader lookup")) return false;
+        jmethodID ctor = env->GetMethodID(loader.get(), "<init>",
+            "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
+        if (!RequireJniValue(env, ctor, "InMemoryDexClassLoader constructor")) return false;
+        LocalRef<jobject> dexLoader(env, env->NewObject(loader.get(), ctor, buffer.get(), g_appClassLoader));
+        if (!RequireJniValue(env, dexLoader.get(), "Load embedded Discord DEX")) return false;
         LocalRef<jstring> bridgeName(
             env, env->NewStringUTF("com.rainzdev.discordrichpresencequest.DiscordRpcBridge"));
         if (!RequireJniValue(env, bridgeName.get(), "Create DiscordRpcBridge class name")) return false;
@@ -545,7 +435,7 @@ namespace {
         // Replace invalid UTF-8 rather than allowing json::dump to throw through
         // a Unity hook because of malformed third-party song metadata.
         const std::string serialized = frame.dump(
-            -1, ' ', false, nlohmann::json::error_handler_t::replace);
+            -1, ' ', true, nlohmann::json::error_handler_t::replace);
         LocalRef<jstring> json(env, env->NewStringUTF(serialized.c_str()));
         if (!RequireJniValue(env, json.get(), "Create Discord activity frame")) {
             return false;
@@ -598,17 +488,6 @@ namespace {
             frameCv.notify_one();
         }
 
-        void CancelPendingAndWaitForIdle() {
-            // Removing pendingFrame alone is not enough: the worker may already
-            // have moved that frame into its local variable and be waiting for
-            // the JNI mutex. Wait until such an in-flight send finishes before
-            // Shutdown clears/disconnects, otherwise the old Quest activity can
-            // be published after the user has selected Desktop Companion mode.
-            std::unique_lock<std::mutex> lock(frameMutex);
-            pendingFrame.reset();
-            frameCv.wait(lock, [this] { return !sending; });
-        }
-
     private:
         void Run() noexcept {
             while (true) {
@@ -621,10 +500,6 @@ namespace {
                     if (stopping && !pendingFrame.has_value()) return;
                     frame = std::move(pendingFrame);
                     pendingFrame.reset();
-                    // Publish this state before releasing frameMutex so mode
-                    // shutdown cannot mistake a dequeued frame for an idle
-                    // dispatcher and race ahead of the actual JNI send.
-                    sending = true;
                 }
 
                 // SendFrame converts expected JNI/Java failures to false. Keep
@@ -641,233 +516,19 @@ namespace {
                     logger.error("FrameDispatcher::Run dropped an activity after a non-standard exception");
                 }
 
-                {
-                    std::lock_guard<std::mutex> lock(frameMutex);
-                    sending = false;
-                }
-                // Wake a mode-switch callback that is waiting to clear Discord
-                // only after no worker frame can still follow that clear.
-                frameCv.notify_all();
             }
         }
 
         std::mutex frameMutex;
         std::condition_variable frameCv;
         std::optional<nlohmann::json> pendingFrame;
-        bool sending = false;
         bool stopping = false;
         std::thread worker;
     };
-
-    // Unity-thread-only observer used by Shutdown to avoid constructing the
-    // function-local dispatcher merely to cancel an empty queue. The worker
-    // never reads or writes this pointer.
-    FrameDispatcher* g_frameDispatcher = nullptr;
-
-    // The function-local lifetime guarantees construction only when Quest mode
-    // actually sends presence and joins the worker before namespace statics die.
     FrameDispatcher& GetFrameDispatcher() {
         static FrameDispatcher dispatcher;
-        g_frameDispatcher = &dispatcher;
         return dispatcher;
     }
-
-    std::string JsonString(const nlohmann::json& object, const char* key) {
-        // Presence text fields have a strict string contract. Reject malformed
-        // values without operator[] insertion or a throwing conversion.
-        if (!object.is_object()) return {};
-        const auto value = object.find(key);
-        if (value == object.end() || !value->is_string()) return {};
-        return value->get_ref<const std::string&>();
-    }
-
-    int JsonInt(const nlohmann::json& object, const char* key, int fallback = 0) {
-        // Parse and clamp explicitly. std::stoi and json::get conversions throw
-        // on malformed/oversized input, which previously relied on a blanket
-        // catch inside a frequently called gameplay path.
-        if (!object.is_object()) return fallback;
-        const auto value = object.find(key);
-        if (value == object.end() || value->is_null()) return fallback;
-        // nlohmann reports unsigned values as integers too, so test unsigned
-        // first to avoid converting a large uint64_t through signed int64_t.
-        if (value->is_number_unsigned()) {
-            const uint64_t parsed = value->get<uint64_t>();
-            return parsed > static_cast<uint64_t>(std::numeric_limits<int>::max())
-                ? std::numeric_limits<int>::max()
-                : static_cast<int>(parsed);
-        }
-        if (value->is_number_integer()) {
-            const int64_t parsed = value->get<int64_t>();
-            return static_cast<int>(std::clamp<int64_t>(
-                parsed, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
-        }
-        if (value->is_number_float()) {
-            const double parsed = value->get<double>();
-            if (!std::isfinite(parsed)) return fallback;
-            return static_cast<int>(std::clamp(
-                parsed, static_cast<double>(std::numeric_limits<int>::min()),
-                static_cast<double>(std::numeric_limits<int>::max())));
-        }
-        if (value->is_string()) {
-            const auto& text = value->get_ref<const std::string&>();
-            int parsed = fallback;
-            const auto result = std::from_chars(text.data(), text.data() + text.size(), parsed);
-            if (result.ec == std::errc{} && result.ptr == text.data() + text.size()) return parsed;
-        }
-        return fallback;
-    }
-
-    double JsonDouble(const nlohmann::json& object, const char* key, double fallback = 0.0) {
-        // strtod exposes malformed/range failures through return state, avoiding
-        // exceptions in the ten-second stat-update path.
-        if (!object.is_object()) return fallback;
-        const auto value = object.find(key);
-        if (value == object.end() || value->is_null()) return fallback;
-        if (value->is_number()) {
-            const double parsed = value->get<double>();
-            return std::isfinite(parsed) ? parsed : fallback;
-        }
-        if (value->is_string()) {
-            const auto& text = value->get_ref<const std::string&>();
-            if (text.empty()) return fallback;
-            char* end = nullptr;
-            errno = 0;
-            const double parsed = std::strtod(text.c_str(), &end);
-            if (errno == 0 && end == text.c_str() + text.size() && std::isfinite(parsed)) return parsed;
-        }
-        return fallback;
-    }
-
-    std::string Join(const std::vector<std::string>& parts, const std::string& separator) {
-        std::ostringstream result;
-        bool first = true;
-        for (const auto& part : parts) {
-            if (part.empty()) continue;
-            if (!first) result << separator;
-            result << part;
-            first = false;
-        }
-        return result.str();
-    }
-
-    std::string JoinMappers(const nlohmann::json& song) {
-        if (!song.contains("mappers") || !song["mappers"].is_array()) return {};
-        std::set<std::string> unique;
-        for (const auto& mapper : song["mappers"]) {
-            if (mapper.is_string() && !mapper.get<std::string>().empty()) unique.insert(mapper.get<std::string>());
-        }
-        return Join(std::vector<std::string>(unique.begin(), unique.end()), ", ");
-    }
-
-    std::string SongDetails(const PresenceState& state) {
-        std::vector<std::string> songParts;
-        if (getConfig().QuestShowSongAuthor.GetValue()) songParts.push_back(JsonString(state.song, "author"));
-        if (getConfig().QuestShowSongTitle.GetValue()) songParts.push_back(JsonString(state.song, "title"));
-        std::string details = Join(songParts, " - ");
-        if (getConfig().QuestShowMappers.GetValue()) {
-            const std::string mappers = JoinMappers(state.song);
-            if (!mappers.empty()) {
-                if (!details.empty()) details += " | ";
-                details += "Mapped by " + mappers;
-            }
-        }
-        return details;
-    }
-
-    std::string GameplayState(const PresenceState& state) {
-        std::vector<std::string> parts;
-        const bool multiplayer = state.phase == "MultiplayerPlaying";
-        const bool spectating = state.phase == "Spectating";
-        if (getConfig().QuestShowStatus.GetValue() && multiplayer) parts.emplace_back("Status: Playing");
-        if (getConfig().QuestShowStatus.GetValue() && spectating) parts.emplace_back("Status: Spectating");
-        if (getConfig().QuestShowDifficulty.GetValue()) parts.push_back(JsonString(state.song, "difficulty"));
-        if (getConfig().QuestShowStatus.GetValue() && multiplayer) parts.emplace_back("Multiplayer");
-        if (multiplayer || spectating) return Join(parts, " | ");
-        if (getConfig().QuestShowScore.GetValue()) parts.push_back("🎯 " + std::to_string(JsonInt(state.stats, "score")));
-        if (getConfig().QuestShowCombo.GetValue()) {
-            // Combo is supplied only by the Quest-mode stat sampler. Spell out
-            // the label and omit an "x" suffix: Beat Saber uses 1x/2x/4x/8x for
-            // its score multiplier, so displaying "8x" here incorrectly makes
-            // the successful-cut streak look like that separate value.
-            parts.push_back("🔥 Combo: " + std::to_string(JsonInt(state.stats, "combo")));
-        }
-        if (getConfig().QuestShowMisses.GetValue()) parts.push_back("❌ " + std::to_string(JsonInt(state.stats, "notesMissed")));
-        if (getConfig().QuestShowBadCuts.GetValue()) parts.push_back("💥 " + std::to_string(JsonInt(state.stats, "notesBadCut")));
-        if (getConfig().QuestShowBombs.GetValue()) parts.push_back("💣 " + std::to_string(JsonInt(state.stats, "bombsHit")));
-        return Join(parts, " | ");
-    }
-
-    nlohmann::json BuildActivity(const PresenceState& state) {
-        nlohmann::json activity;
-        activity["name"] = "Beat Saber";
-        activity["type"] = 0;
-
-        std::string stateText;
-        std::string details;
-        if (state.phase == "MainMenu") {
-            if (getConfig().QuestShowStatus.GetValue()) stateText = "Status: Main Menu";
-        } else if (state.phase == "LevelSelect") {
-            if (getConfig().QuestShowStatus.GetValue()) stateText = "Status: Level Selection Menu";
-        } else if (state.phase == "Playing" || state.phase == "MultiplayerPlaying" || state.phase == "Spectating") {
-            stateText = GameplayState(state);
-            details = SongDetails(state);
-        } else if (state.phase == "Paused") {
-            if (getConfig().QuestShowStatus.GetValue()) stateText = "Level Paused";
-            details = SongDetails(state);
-        } else if (state.phase == "Cleared" || state.phase == "Failed") {
-            std::vector<std::string> parts;
-            if (getConfig().QuestShowStatus.GetValue()) {
-                parts.push_back(state.phase == "Cleared" ? "Status: Cleared" : "Status: Failed");
-            }
-            if (getConfig().QuestShowDifficulty.GetValue()) parts.push_back(JsonString(state.song, "difficulty"));
-            stateText = Join(parts, " | ");
-            details = SongDetails(state);
-        } else if (state.phase == "Lobby") {
-            if (getConfig().QuestShowStatus.GetValue()) details = "Status: Multiplayer Lobby";
-            if (getConfig().QuestShowMultiplayer.GetValue()) {
-                stateText = std::to_string(state.playerCount) + " players waiting...";
-            }
-        }
-
-        if (!stateText.empty()) activity["state"] = stateText;
-        if (!details.empty()) activity["details"] = details;
-
-        const bool timedPhase = state.phase == "Playing" || state.phase == "MultiplayerPlaying" || state.phase == "Spectating";
-        if (timedPhase && getConfig().QuestShowTimer.GetValue() && state.songStart > 0 && state.songEnd > state.songStart) {
-            activity["timestamps"] = {{"start", state.songStart}, {"end", state.songEnd}};
-        }
-
-        nlohmann::json assets;
-        const bool coverPhase = state.phase == "Playing" || state.phase == "MultiplayerPlaying" ||
-            state.phase == "Spectating" || state.phase == "Paused" || state.phase == "Failed";
-        if (coverPhase && getConfig().QuestShowCoverArt.GetValue()) {
-            const std::string cover = JsonString(state.song, "coverURL");
-            if (!cover.empty() && cover != "null") assets["large_image"] = cover;
-        }
-        if (getConfig().QuestShowPlatform.GetValue()) {
-            assets["small_image"] = kQuestBadgeUrl;
-            assets["small_text"] = "Meta Quest";
-        }
-        if (!assets.empty()) activity["assets"] = assets;
-
-        if (state.phase == "Lobby" && getConfig().QuestShowMultiplayer.GetValue()) {
-            const bool hasValidParty = !state.partyId.empty() && state.maxPlayerCount > 0;
-            if (hasValidParty) {
-                activity["party"] = {
-                    {"id", state.partyId},
-                    {"size", {state.playerCount, state.maxPlayerCount}}
-                };
-                // Discord validates join secrets as part of a party. Emitting a
-                // secret by itself causes SET_ACTIVITY to be rejected, so keep
-                // both fields governed by the same validity condition.
-                if (!state.lobbyCode.empty()) {
-                    activity["secrets"] = {{"join", "bsrpc://BeatTogether/" + state.lobbyCode}};
-                }
-            }
-        }
-        return activity;
-    }
-
     void SendCurrentLocked() {
         nlohmann::json frame = {
             {"cmd", "SET_ACTIVITY"},
@@ -891,19 +552,10 @@ namespace {
         }
     }
 
-    void StartSong(PresenceState& state, const nlohmann::json& event, const std::string& phase) {
-        state.phase = phase;
-        state.song = event;
-        state.stats = nlohmann::json::object();
-        state.songLength = std::max(0, JsonInt(event, "duration"));
-        state.songStart = std::time(nullptr);
-        state.songEnd = state.songStart + state.songLength;
-        state.pauseStart = 0;
-    }
 }
 
 namespace QuestDiscord {
-    bool Initialize() {
+    bool Initialize(bool force) {
         std::lock_guard<std::mutex> lock(g_jniMutex);
         // Use the same lifetime rule on the Unity path. It is normally already
         // attached, but the guard also keeps future call sites safe if that ever
@@ -912,151 +564,33 @@ namespace QuestDiscord {
         JNIEnv* env = jni.get();
         // Initialize is called from a Unity/BSML callback. Capture its app class
         // loader before any native worker is asked to load the helper DEX.
+        if (force && env && g_bridge) {
+            env->CallVoidMethod(g_bridge, g_disconnect);
+            CheckAndClearException(env, "Disconnect before reconnect");
+        }
         const bool result = env && CacheApplicationContextLocked(env) && EnsureConnectedLocked(env);
         if (result) logger.info("Quest Discord RPC binding started");
         else logger.error("Quest Discord RPC initialization failed: {}", g_nativeError);
         return result;
     }
 
-    void Shutdown() {
-        // Clear the activity while the bridge is still connected. This path is
-        // intentionally synchronous because immediately disconnecting first
-        // would race and discard the final clear frame.
-        // Do not construct a worker just to shut down a bridge that never sent
-        // an activity (for example, when initialization failed at startup).
-        if (g_frameDispatcher) g_frameDispatcher->CancelPendingAndWaitForIdle();
-        bool hasLoadedBridge = false;
-        {
-            std::lock_guard<std::mutex> lock(g_jniMutex);
-            hasLoadedBridge = g_bridge != nullptr;
+    void HandleEvent(const nlohmann::json& event) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(g_stateMutex);
+            if (ApplyEvent(g_state, event, std::time(nullptr))) SendCurrentLocked();
+        } catch (...) {
+            logger.error("Could not publish Discord activity");
         }
-        if (hasLoadedBridge) {
-            nlohmann::json clearFrame = {
-                {"cmd", "SET_ACTIVITY"},
-                {"args", {{"pid", getpid()}, {"activity", nullptr}}},
-                {"nonce", std::to_string(g_nonce.fetch_add(1))}
-            };
-            SendFrame(clearFrame);
-        }
-
-        std::lock_guard<std::mutex> lock(g_jniMutex);
-        if (!g_bridge) return;
-        ScopedJniEnv jni;
-        JNIEnv* env = jni.get();
-        if (env) {
-            if (g_disconnect) {
-                env->CallVoidMethod(g_bridge, g_disconnect);
-                CheckAndClearException(env, "DiscordRpcBridge.disconnect");
-            }
-
-            // Release the global reference and method cache so reconnecting
-            // always starts from a complete, internally consistent bridge.
-            env->DeleteGlobalRef(g_bridge);
-            g_bridge = nullptr;
-            g_connect = nullptr;
-            g_sendFrame = nullptr;
-            g_disconnect = nullptr;
-            g_getState = nullptr;
-            g_getLastError = nullptr;
-            // Keep g_appClassLoader/g_activityContext for the Beat Saber process
-            // lifetime. They are tiny global references and are required for a
-            // later Quest-mode reconnect from the native dispatcher; deleting
-            // them here would recreate the class-loader failure fixed above.
-        }
-        logger.info("Quest Discord RPC disconnected");
-    }
-
-    void HandleEvent(const nlohmann::json& event) {
-        const std::string type = JsonString(event, "type");
-        if (type.empty() || type == "HeartbeatReceiver") return;
-
-        std::lock_guard<std::mutex> lock(g_stateMutex);
-        if (type == "MainMenuInitialized") {
-            g_state.phase = "MainMenu";
-        } else if (type == "LevelSelectionMenuInitialized") {
-            g_state.phase = "LevelSelect";
-        } else if (type == "BeatmapInitialized") {
-            StartSong(g_state, event, "Playing");
-        } else if (type == "BeatmapCoverResolved") {
-            // A custom song is published immediately, before BeatSaver returns.
-            // Apply only the late cover URL so the network response cannot reset
-            // elapsed time, live stats, or a Paused state.
-            if (event.contains("coverURL") && !event["coverURL"].is_null()) {
-                g_state.song["coverURL"] = event["coverURL"];
-            }
-        } else if (type == "MultiplayerBeatmapInitialized") {
-            StartSong(g_state, event, "MultiplayerPlaying");
-            g_state.partyId.clear();
-        } else if (type == "SpectateInitialized") {
-            StartSong(g_state, event, "Spectating");
-        } else if (type == "BeatmapStatUpdate") {
-            if (g_state.phase != "Playing" && g_state.phase != "MultiplayerPlaying" && g_state.phase != "Spectating") return;
-            g_state.stats = event;
-            const double currentTime = JsonDouble(event, "currentTime", -1.0);
-            if (currentTime >= 0.0 && g_state.songLength > 0) {
-                g_state.songStart = std::time(nullptr) - static_cast<std::time_t>(currentTime);
-                g_state.songEnd = g_state.songStart + g_state.songLength;
-            }
-        } else if (type == "BeatmapPaused") {
-            g_state.phase = "Paused";
-            g_state.pauseStart = std::time(nullptr);
-        } else if (type == "BeatmapResumed") {
-            if (g_state.pauseStart > 0) {
-                const std::time_t pausedFor = std::time(nullptr) - g_state.pauseStart;
-                g_state.songStart += pausedFor;
-                g_state.songEnd += pausedFor;
-            }
-            g_state.pauseStart = 0;
-            g_state.phase = "Playing";
-        } else if (type == "BeatmapRestarted") {
-            g_state.phase = "Playing";
-            g_state.stats = nlohmann::json::object();
-            g_state.songStart = std::time(nullptr);
-            g_state.songLength = std::max(g_state.songLength, JsonInt(event, "duration"));
-            g_state.songEnd = g_state.songStart + g_state.songLength;
-            g_state.pauseStart = 0;
-        } else if (type == "BeatmapCleared") {
-            for (const char* key : {"title", "author", "duration", "mappers", "difficulty", "coverURL"}) {
-                if (event.contains(key) && !event[key].is_null()) g_state.song[key] = event[key];
-            }
-            g_state.phase = "Cleared";
-        } else if (type == "BeatmapFailed") {
-            g_state.phase = "Failed";
-        } else if (type == "LobbyPlayerOnConnect" || type == "LobbyPlayerOnDisconnect" ||
-                   type == "LobbyLocalPlayerOnConnect") {
-            // Treat the local player's first connection as a real lobby event;
-            // otherwise solo waiting lobbies never acquire party presence.
-            g_state.phase = "Lobby";
-            g_state.playerCount = JsonInt(event, "playerCount");
-            g_state.maxPlayerCount = JsonInt(event, "maxPlayerCount");
-            g_state.lobbyCode = JsonString(event, "lobbyCode");
-            if (g_state.partyId.empty()) g_state.partyId = "party_" + std::to_string(std::time(nullptr));
-        } else if (type == "LobbyLocalPlayerOnDisconnect") {
-            // Local disconnect ends the lobby even if no remote-player callback
-            // follows, so discard join secrets and party identifiers promptly.
-            g_state.phase = "MainMenu";
-            g_state.playerCount = 0;
-            g_state.maxPlayerCount = 0;
-            g_state.lobbyCode.clear();
-            g_state.partyId.clear();
-        } else if (type == "MultiplayerBeatmapFinished") {
-            // Multiplayer results previously left Discord showing a running song
-            // forever because this event was silently ignored.
-            g_state.phase = "Lobby";
-        } else {
-            return;
-        }
-        SendCurrentLocked();
     }
 
     void Refresh() {
-        if (!getConfig().UseQuestDiscord.GetValue()) return;
         std::lock_guard<std::mutex> lock(g_stateMutex);
         SendCurrentLocked();
     }
 
     std::string GetConnectionStatus() {
-        std::lock_guard<std::mutex> lock(g_jniMutex);
+        std::unique_lock<std::mutex> lock(g_jniMutex, std::try_to_lock);
+        if (!lock.owns_lock()) return "Sending";
         if (!g_bridge) return g_nativeError.empty() ? "Not connected" : g_nativeError;
         // The status path owns jstring LocalRefs too. Keeping attachment cleanup
         // in this guard prevents the same detach-before-destruction crash if a
@@ -1075,7 +609,7 @@ namespace QuestDiscord {
         if (!ReadJString(env, state.get(), "Read Discord bridge state", result)) {
             return g_nativeError;
         }
-        if (result == "ERROR" || result == "CLOSED") {
+        {
             LocalRef<jstring> error(
                 env, static_cast<jstring>(env->CallObjectMethod(g_bridge, g_getLastError)));
             if (!CheckAndClearException(env, "DiscordRpcBridge.getLastError")) {
@@ -1087,11 +621,5 @@ namespace QuestDiscord {
             }
         }
         return result;
-    }
-
-    bool IsHelperAvailable() {
-        // access() is a read-only packaging diagnostic used by the startup log;
-        // it does not load the DEX or initiate a Discord service binding.
-        return access(kHelperSource, R_OK) == 0;
     }
 }

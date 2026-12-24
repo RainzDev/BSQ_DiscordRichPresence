@@ -5,17 +5,6 @@
 
 
 DECLARE_CONFIG(Config) {
-    CONFIG_VALUE(PCIPSetting, std::string, "Private IP", "");
-    CONFIG_VALUE(PortSetting, std::string, "Port", "8080");
-    CONFIG_VALUE(FirstTime, bool, "First Time", true);
-
-    // Keep Quest transport/privacy settings separate from the desktop payload;
-    // switching back to the companion therefore preserves its original format.
-    CONFIG_VALUE(UseQuestDiscord, bool, "Use Quest Discord App", false);
-
-    // Store the native Quest activity cadence independently from the desktop
-    // companion's fixed ten-second update loop. Older configs omit this entry
-    // and therefore retain the established ten-second default automatically.
     CONFIG_VALUE(QuestUpdateIntervalSeconds, int, "Quest Discord Update Interval Seconds", 10);
 
     // Each value controls one independently optional Discord activity field so
@@ -26,9 +15,6 @@ DECLARE_CONFIG(Config) {
     CONFIG_VALUE(QuestShowMappers, bool, "Show Mappers", true);
     CONFIG_VALUE(QuestShowDifficulty, bool, "Show Difficulty", true);
     CONFIG_VALUE(QuestShowScore, bool, "Show Score", true);
-    // Combo is a native Quest activity field only. Keeping its preference in
-    // the Quest group prevents this addition from changing the payload expected
-    // by the unmodified Desktop Companion application.
     CONFIG_VALUE(QuestShowCombo, bool, "Show Current Combo", true);
     CONFIG_VALUE(QuestShowMisses, bool, "Show Missed Notes", true);
     CONFIG_VALUE(QuestShowBadCuts, bool, "Show Bad Cuts", true);

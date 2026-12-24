@@ -56,6 +56,23 @@ add_library(
 # Add include directories to compilation
 target_include_directories(${COMPILE_ID} PRIVATE ${INCLUDE_DIR} ${SOURCE_DIR})
 
+# Embed DEX in the native library; Android loads it directly from read-only memory.
+set(HELPER_DEX "${CMAKE_CURRENT_SOURCE_DIR}/build/android-helper/dex/classes.dex")
+set(HELPER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build-discord-rpc-helper.ps1")
+file(GLOB_RECURSE HELPER_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/android-helper/src/*.java")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${HELPER_DEX}" "${HELPER_SCRIPT}" ${HELPER_SOURCES})
+foreach(INPUT IN ITEMS "${HELPER_SCRIPT}" ${HELPER_SOURCES})
+    if(NOT EXISTS "${HELPER_DEX}" OR "${INPUT}" IS_NEWER_THAN "${HELPER_DEX}")
+        execute_process(COMMAND pwsh -NoProfile -File "${HELPER_SCRIPT}" COMMAND_ERROR_IS_FATAL ANY)
+        break()
+    endif()
+endforeach()
+file(READ "${HELPER_DEX}" DEX_HEX HEX)
+string(REGEX REPLACE "(..)" "0x\\1," DEX_BYTES "${DEX_HEX}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/discord_dex.hpp"
+    CONTENT "alignas(4) constexpr unsigned char discordDex[] = {@DEX_BYTES@};\n" @ONLY)
+target_include_directories(${COMPILE_ID} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
 # Link necessary Android libraries
 target_link_libraries(${COMPILE_ID} PRIVATE -llog)
 

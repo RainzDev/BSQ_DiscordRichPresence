@@ -22,135 +22,100 @@ public final class DiscordRpcBridge {
     private static final String SERVICE_ACTION = "com.discord.socialsdk.rpc.IDiscordRpcService";
 
     private final Context context;
-    private volatile IBinder connection;
+    private final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private static final long TIMEOUT_MS = 10000;
     private volatile String state = "DISCONNECTED";
     private volatile String lastError = "";
-    private volatile String pendingFrame;
-    // ServiceConnection callbacks may run on Android's main thread while JNI
-    // calls arrive from a native worker, so every cross-thread field needs
-    // either volatile visibility or synchronization on this bridge instance.
-    private volatile boolean bound;
-    private volatile long applicationId;
-    private volatile String version;
+    private Binding active;
+    private IBinder connection;
+    private String pendingFrame;
+    // Serialize outgoing calls without blocking Binder callbacks on the state lock.
+    private final Object sendLock = new Object();
 
-    private final Binder callback = new Binder() {
-        {
+    private final class Binding extends Binder implements ServiceConnection {
+        final long applicationId;
+        final String version;
+        final Runnable timeout = () -> {
+            synchronized (DiscordRpcBridge.this) {
+                if (connection == null) terminate(this, "Discord RPC binding timed out");
+            }
+        };
+
+        Binding(long applicationId, String version) {
+            this.applicationId = applicationId;
+            this.version = version;
             attachInterface((IInterface) null, CALLBACK_DESCRIPTOR);
         }
 
         @Override
         public boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
             if (code == INTERFACE_TRANSACTION) {
-                // One-way Binder calls are allowed to omit a reply parcel.
                 if (reply != null) reply.writeString(CALLBACK_DESCRIPTOR);
                 return true;
             }
-            if (code == 1) {
-                data.enforceInterface(CALLBACK_DESCRIPTOR);
-                String frame = data.readString();
-                handleIncomingFrame(frame);
-                if (reply != null) reply.writeNoException();
-                return true;
+            if (code != 1 && code != 2) return super.onTransact(code, data, reply, flags);
+            data.enforceInterface(CALLBACK_DESCRIPTOR);
+            synchronized (DiscordRpcBridge.this) {
+                if (active == this) {
+                    if (code == 1) handleIncomingFrame(data.readString());
+                    else terminate(this, "Discord closed: " + data.readInt() + ": " + data.readString());
+                }
             }
-            if (code == 2) {
-                data.enforceInterface(CALLBACK_DESCRIPTOR);
-                int closeCode = data.readInt();
-                String message = data.readString();
-                connection = null;
-                state = "CLOSED";
-                lastError = closeCode + ": " + (message == null ? "" : message);
-                Log.w(TAG, "Discord RPC closed: " + lastError);
-                if (reply != null) reply.writeNoException();
-                return true;
-            }
-            return super.onTransact(code, data, reply, flags);
+            if (reply != null) reply.writeNoException();
+            return true;
         }
-    };
 
-    private final ServiceConnection serviceConnection = new ServiceConnection() {
         @Override
         public void onServiceConnected(ComponentName name, IBinder service) {
-            // A null service or a callback delivered after unbind must not be
-            // passed to transact; either case is a recoverable binding failure.
-            if (service == null) {
-                releaseTerminalBinding("Discord connected without providing an RPC binder");
-                return;
-            }
-            if (!bound) {
-                Log.w(TAG, "Ignoring Discord connection delivered after unbind");
-                return;
-            }
-            try {
-                IBinder connected;
-                Parcel data = Parcel.obtain();
-                Parcel reply = Parcel.obtain();
-                try {
-                    data.writeInterfaceToken(SERVICE_DESCRIPTOR);
-                    data.writeLong(applicationId);
-                    data.writeString(version);
-                    data.writeStrongBinder(callback);
-                    if (!service.transact(1, data, reply, 0)) {
-                        throw new RemoteException("Discord rejected the connect transaction");
-                    }
-                    reply.readException();
-                    connected = reply.readStrongBinder();
-                } finally {
-                    reply.recycle();
-                    data.recycle();
-                }
-
-                if (connected == null) {
-                    fail("Discord refused the RPC connection");
-                    return;
-                }
-                synchronized (DiscordRpcBridge.this) {
-                    // Do not publish the binder until this synchronized block.
-                    // Publishing it immediately after the handshake allowed a
-                    // native send to overtake pendingFrame; this callback would
-                    // then send the older pending activity last and make Discord
-                    // visibly move backward to stale state.
-                    if (!bound) {
-                        return;
-                    }
-                    connection = connected;
-                    state = "CONNECTED";
-                    String queued = pendingFrame;
-                    pendingFrame = null;
-                    // Java monitors are reentrant, so keeping the pending send
-                    // inside the same critical section safely calls the
-                    // synchronized method while preventing a newer native frame
-                    // from being delivered first.
-                    if (queued != null) sendFrame(queued);
-                }
-            } catch (Exception error) {
-                connection = null;
-                fail("Connect failed: " + error);
-            }
-        }
-
-        @Override
-        public void onServiceDisconnected(ComponentName name) {
             synchronized (DiscordRpcBridge.this) {
-                connection = null;
-                // Android still owns this binding and may reconnect it
-                // automatically. Keeping bound=true prevents connect() from
-                // creating a second binding with the same ServiceConnection.
-                state = "DISCONNECTED";
+                if (active != this) return;
+            }
+            // A slow synchronous handshake must not block the main looper's timeout.
+            new Thread(() -> handshake(service), "Discord RPC connect").start();
+        }
+
+        private void handshake(IBinder service) {
+            Parcel data = Parcel.obtain();
+            Parcel reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(SERVICE_DESCRIPTOR);
+                data.writeLong(applicationId);
+                data.writeString(version);
+                data.writeStrongBinder(this);
+                if (!service.transact(1, data, reply, 0)) throw new RemoteException("Connect rejected");
+                reply.readException();
+                IBinder connected = reply.readStrongBinder();
+                if (connected == null) throw new RemoteException("Discord refused the RPC connection");
+                synchronized (sendLock) {
+                    String queued;
+                    synchronized (DiscordRpcBridge.this) {
+                        if (active != this) return;
+                        handler.removeCallbacks(timeout);
+                        connection = connected;
+                        if (!"READY".equals(state)) state = "CONNECTED";
+                        queued = pendingFrame;
+                        pendingFrame = null;
+                    }
+                    if (queued != null) transmit(this, connected, queued);
+                }
+            } catch (RemoteException | RuntimeException error) {
+                terminate(this, "Connect failed: " + error);
+            } finally {
+                reply.recycle();
+                data.recycle();
             }
         }
 
-        @Override
-        public void onBindingDied(ComponentName name) {
-            // A dead binding is terminal and Android requires an explicit
-            // unbind before this ServiceConnection can be rebound cleanly.
-            releaseTerminalBinding("Discord RPC binding died");
+        @Override public void onServiceDisconnected(ComponentName name) {
+            terminate(this, "Discord RPC service disconnected");
         }
-
-        @Override
-        public void onNullBinding(ComponentName name) {
-            releaseTerminalBinding("Discord returned a null RPC binding");
+        @Override public void onBindingDied(ComponentName name) {
+            terminate(this, "Discord RPC binding died");
         }
-    };
+        @Override public void onNullBinding(ComponentName name) {
+            terminate(this, "Discord returned a null RPC binding");
+        }
+    }
 
     public DiscordRpcBridge(Context context) {
         // Some test or vendor contexts return null here. Retain the validated
@@ -160,42 +125,43 @@ public final class DiscordRpcBridge {
     }
 
     public synchronized boolean connect(long applicationId, String version) {
-        if (connection != null || (bound && "BINDING".equals(state))) return true;
-
-        // A failed/dead binding can leave Android's bound flag set without a
-        // usable connection. Remove it before retrying so Reconnect can work.
-        if (bound) {
-            bound = false;
-            try {
-                context.unbindService(serviceConnection);
-            } catch (IllegalArgumentException error) {
-                Log.w(TAG, "Stale Discord binding was already removed", error);
-            }
-        }
-        this.applicationId = applicationId;
-        this.version = version == null ? "1" : version;
-        this.lastError = "";
-        this.state = "BINDING";
-
+        if (active != null) return true;
+        lastError = "";
+        state = "BINDING";
+        Binding binding = new Binding(applicationId, version);
+        active = binding;
         Intent intent = new Intent(SERVICE_ACTION);
         intent.setComponent(new ComponentName("com.discord", "com.discord.socialrpc.DiscordRpcService"));
         try {
-            bound = context.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE);
-            if (!bound) fail("Discord RPC service was not found. Install Discord and apply the Beat Saber package-visibility patch.");
-            return bound;
-        } catch (SecurityException | IllegalArgumentException error) {
-            bound = false;
-            fail("Could not bind Discord RPC service: " + error);
-            return false;
+            if (context.bindService(intent, binding, Context.BIND_AUTO_CREATE)) {
+                handler.postDelayed(binding.timeout, TIMEOUT_MS);
+                return true;
+            }
+            terminate(binding, "Discord RPC service was not found. Install Discord and apply the Beat Saber package-visibility patch.");
+        } catch (RuntimeException error) {
+            terminate(binding, "Could not bind Discord RPC service: " + error);
+        }
+        return false;
+    }
+
+    public boolean sendFrame(String frame) {
+        synchronized (sendLock) {
+            Binding binding;
+            IBinder target;
+            synchronized (this) {
+                binding = active;
+                if (binding == null) return false;
+                target = connection;
+                if (target == null) {
+                    pendingFrame = frame;
+                    return true;
+                }
+            }
+            return transmit(binding, target, frame);
         }
     }
 
-    public synchronized boolean sendFrame(String frame) {
-        IBinder target = connection;
-        if (target == null) {
-            pendingFrame = frame;
-            return bound;
-        }
+    private boolean transmit(Binding binding, IBinder target, String frame) {
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
@@ -207,8 +173,7 @@ public final class DiscordRpcBridge {
         } catch (RemoteException | RuntimeException error) {
             // Drop the dead connection so the next native send can reconnect
             // instead of repeatedly transacting on the same failed binder.
-            connection = null;
-            fail("Send failed: " + error);
+            terminate(binding, "Send failed: " + error);
             return false;
         } finally {
             reply.recycle();
@@ -216,36 +181,41 @@ public final class DiscordRpcBridge {
         }
     }
 
-    public synchronized void disconnect() {
-        IBinder target = connection;
-        // Clear bound before IPC so a late ServiceConnection callback cannot
-        // repopulate connection while shutdown is already in progress.
-        boolean wasBound = bound;
-        bound = false;
+    private synchronized void terminate(Binding binding, String error) {
+        if (active != binding) return;
+        active = null;
+        handler.removeCallbacks(binding.timeout);
         connection = null;
         pendingFrame = null;
-        if (target != null) {
-            Parcel data = Parcel.obtain();
-            Parcel reply = Parcel.obtain();
-            try {
-                data.writeInterfaceToken(CONNECTION_DESCRIPTOR);
-                target.transact(2, data, reply, 0);
-                reply.readException();
-            } catch (RemoteException | RuntimeException error) {
-                Log.w(TAG, "Disconnect transaction failed", error);
-            } finally {
-                reply.recycle();
-                data.recycle();
-            }
+        try {
+            context.unbindService(binding);
+        } catch (IllegalArgumentException ignored) {
+            // bindService may have failed before Android registered the binding.
         }
-        if (wasBound) {
-            try {
-                context.unbindService(serviceConnection);
-            } catch (IllegalArgumentException error) {
-                Log.w(TAG, "Unbind failed", error);
-            }
+        if (error != null) fail(error);
+        else state = "DISCONNECTED";
+    }
+
+    public void disconnect() {
+        IBinder target;
+        synchronized (this) {
+            if (active == null) return;
+            target = connection;
+            terminate(active, null);
         }
-        state = "DISCONNECTED";
+        if (target == null) return;
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CONNECTION_DESCRIPTOR);
+            target.transact(2, data, reply, 0);
+            reply.readException();
+        } catch (RemoteException | RuntimeException error) {
+            Log.w(TAG, "Disconnect transaction failed", error);
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
     }
 
     public String getState() {
@@ -285,31 +255,10 @@ public final class DiscordRpcBridge {
                 Log.w(TAG, lastError);
                 return;
             }
-            Log.d(TAG, "Discord frame: " + frame);
+            if ("SET_ACTIVITY".equals(message.optString("cmd"))) lastError = "";
         } catch (JSONException error) {
             lastError = "Could not parse Discord callback frame: " + error + "; frame=" + frame;
             Log.w(TAG, lastError);
-        }
-    }
-
-    private void releaseTerminalBinding(String message) {
-        boolean shouldUnbind;
-        synchronized (this) {
-            connection = null;
-            shouldUnbind = bound;
-            // Clear this before unbindService because Android may deliver a late
-            // callback; onServiceConnected will then reject that stale callback.
-            bound = false;
-            fail(message);
-        }
-        if (shouldUnbind) {
-            try {
-                context.unbindService(serviceConnection);
-            } catch (IllegalArgumentException error) {
-                // The framework may already have removed a terminal binding.
-                // This is safe, but log it so bookkeeping problems are visible.
-                Log.w(TAG, "Terminal Discord binding was already removed", error);
-            }
         }
     }
 

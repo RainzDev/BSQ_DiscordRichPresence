@@ -5,11 +5,8 @@
 #include "nlohmann/json.hpp"
 
 namespace QuestDiscord {
-    bool Initialize();
-    void Shutdown();
-    void HandleEvent(const nlohmann::json& event);
+    bool Initialize(bool force = false);
+    void HandleEvent(const nlohmann::json& event) noexcept;
     void Refresh();
     std::string GetConnectionStatus();
-    // Used only for diagnostics; this does not load or execute the helper.
-    bool IsHelperAvailable();
 }

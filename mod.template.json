@@ -3,7 +3,7 @@
   "name": "${mod_name}",
   "id": "${mod_id}",
   "version": "${version}",
-  "coverImage": "cover.jpg",
+  "coverImage": "cover.png",
   "author": "Jess",
   "packageId": "com.beatgames.beatsaber",
   "packageVersion": "1.40.8_7379",
@@ -13,20 +13,9 @@
       "com.discord"
     ]
   },
-  "dependencies": [
-    {
-      "version": "*",
-      "id": "morebuttons",
-      "downloadIfMissing": "https://github.com/Metalit/MoreButtons/releases/download/v1.0.4/MoreButtons.qmod"
-    }
-  ],
+  "dependencies": [],
   "modFiles": [],
   "lateModFiles": [],
   "libraryFiles": [],
-  "fileCopies": [
-    {
-      "name": "discord-rpc-helper.jar",
-      "destination": "/sdcard/ModData/com.beatgames.beatsaber/Mods/DiscordRichPresence/discord-rpc-helper.jar"
-    }
-  ]
+  "fileCopies": []
 }

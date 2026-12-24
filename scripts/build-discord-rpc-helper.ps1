@@ -5,10 +5,6 @@ $sourceRoot = Join-Path (Join-Path $repoRoot 'android-helper') 'src'
 $outputRoot = Join-Path (Join-Path $repoRoot 'build') 'android-helper'
 $classesRoot = Join-Path $outputRoot 'classes'
 $dexRoot = Join-Path $outputRoot 'dex'
-# Build each path segment with Join-Path. A backslash inside the child string is
-# a directory separator on Windows but a literal filename character on Linux,
-# which would put the CI helper beside the build directory instead of in it.
-$jarPath = Join-Path (Join-Path $repoRoot 'build') 'discord-rpc-helper.jar'
 $isWindowsHost = $env:OS -eq 'Windows_NT'
 
 function Find-RequiredTool {
@@ -29,7 +25,7 @@ function Find-RequiredTool {
 # compatibility fallbacks for the workstation on which this mod was developed;
 # they are no longer requirements for another contributor or GitHub Actions.
 $javaExecutableSuffix = if ($isWindowsHost) { '.exe' } else { '' }
-$javaHomeCandidates = @($env:JAVA_HOME) | Where-Object { $_ }
+$javaHomeCandidates = @($env:JAVA_HOME | Where-Object { $_ })
 if ($isWindowsHost) {
     # Never pass a Windows drive path to Join-Path under Linux PowerShell.
     # GitHub Actions supplies JAVA_HOME, while this fallback remains useful on
@@ -39,17 +35,11 @@ if ($isWindowsHost) {
 $javacCandidates = @($javaHomeCandidates | ForEach-Object {
     Join-Path (Join-Path $_ 'bin') "javac$javaExecutableSuffix"
 })
-$jarCandidates = @($javaHomeCandidates | ForEach-Object {
-    Join-Path (Join-Path $_ 'bin') "jar$javaExecutableSuffix"
-})
 $javacOnPath = Get-Command javac -ErrorAction SilentlyContinue
-$jarOnPath = Get-Command jar -ErrorAction SilentlyContinue
 if ($javacOnPath) { $javacCandidates += $javacOnPath.Source }
-if ($jarOnPath) { $jarCandidates += $jarOnPath.Source }
 $javac = Find-RequiredTool -DisplayName 'javac' -Candidates $javacCandidates
-$jar = Find-RequiredTool -DisplayName 'jar' -Candidates $jarCandidates
 
-$androidSdkRoots = @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT) | Where-Object { $_ }
+$androidSdkRoots = @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT | Where-Object { $_ })
 if ($isWindowsHost) {
     # As with Java above, only evaluate the workstation fallback on Windows;
     # Linux runners do not have a C: provider for PowerShell to resolve.
@@ -105,13 +95,4 @@ if (-not $classFiles) { throw 'javac completed without producing any class files
 & $d8 --min-api 29 --output $dexRoot $classFiles
 if ($LASTEXITCODE -ne 0) { throw "d8 failed with exit code $LASTEXITCODE" }
 
-if (Test-Path -LiteralPath $jarPath) { Remove-Item -LiteralPath $jarPath -Force }
-Push-Location $dexRoot
-try {
-    & $jar --create --file $jarPath 'classes.dex'
-    if ($LASTEXITCODE -ne 0) { throw "jar failed with exit code $LASTEXITCODE" }
-} finally {
-    Pop-Location
-}
-
-Get-FileHash -Algorithm SHA256 -LiteralPath $jarPath
+Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dexRoot 'classes.dex')

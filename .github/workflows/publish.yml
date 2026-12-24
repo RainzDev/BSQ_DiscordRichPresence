@@ -40,7 +40,7 @@ jobs:
         shell: pwsh
         run: ./scripts/build-discord-rpc-helper.ps1
 
-      - name: Test MBF manifest injector
+      - name: Test presence and MBF manifest injection
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Setup QPM

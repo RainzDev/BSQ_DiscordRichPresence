@@ -35,7 +35,7 @@ class InjectorTests(unittest.TestCase):
 
     def create_qmod(self, duplicate_manifest=False):
         with zipfile.ZipFile(self.qmod, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("cover.jpg", b"cover payload")
+            archive.writestr("cover.png", b"cover payload")
             archive.writestr(
                 "mod.json",
                 json.dumps(
